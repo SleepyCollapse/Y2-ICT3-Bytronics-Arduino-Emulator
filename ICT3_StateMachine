@@ -74,6 +74,7 @@ const uint8_t INVERTED_PINS[] = {42, 44, 46};   // 46 = STOP (normally closed)
 const unsigned long DEBOUNCE_MS        = 20;
 const unsigned long SORT_WINDOW_MS     = 80;   // IP0 counts as "metal" if seen within this of IP1
 const unsigned long SORT_PULSE_MS      = 500;  // OP1 on-time
+const unsigned long SORT_CHUTE_MS      = 700;  // after OP1 kick: time for ring to flow down the chute
 const unsigned long RELOAD_PULSE_MS    = 500;  // OP2 on-time
 const unsigned long RELOAD_LOCKOUT_MS  = 1000; // min gap between dispenses
 const unsigned long REJECT_DELAY_MS    = 0;    // IP5 -> OP3 fire (sensor-to-solenoid distance / belt speed)
@@ -134,7 +135,7 @@ uint8_t partQueue[MAX_QUEUE];
 int queueHead = 0, queueTail = 0, queueCount = 0;
 
 // Station states
-enum SortState   { SORT_IDLE, SORT_CLASSIFY, SORT_WAIT_RETRACT, SORT_WAIT_CLEAR };
+enum SortState   { SORT_IDLE, SORT_CLASSIFY, SORT_CHUTE_DELAY, SORT_WAIT_RETRACT, SORT_WAIT_CLEAR };
 enum ReloadState { RL_IDLE, RL_WAIT_RING, RL_LOCKOUT };
 enum RejState    { RJ_IDLE, RJ_DELAY, RJ_WAIT_RETRACT };
 
@@ -340,14 +341,7 @@ void sorterStation() {
         } else if (counter1 < MAG_CAPACITY) {
           LOG(F("[SORT] PLASTIC -> OP1 kick into magazine"));
           startPulse(OP1_SORT_SOL, SORT_PULSE_MS);
-          counter1++;
-          notifiedFull = false;
-          printStats();
-          if (counter1 >= MAG_CAPACITY && !notifiedFull) {
-            LOG(F("[SORT] MAGAZINE FULL (5/5) - further plastic passes"));
-            notifiedFull = true;
-          }
-          sortState = SORT_WAIT_RETRACT;
+          sortState = SORT_CHUTE_DELAY;
         } else {
           LOG(F("[SORT] PLASTIC but magazine full -> pass (overflow)"));
           sortState = SORT_WAIT_CLEAR;
@@ -356,12 +350,29 @@ void sorterStation() {
       }
       break;
 
+    case SORT_CHUTE_DELAY:
+      // Non-blocking 700 ms wait from the kick so the ring can flow down the
+      // chute. The ring is only counted into the magazine once it has landed,
+      // so the reload station can't dispense it while it is still sliding.
+      if (now - sortT0 >= SORT_CHUTE_MS) {
+        counter1++;
+        notifiedFull = false;
+        LOG(F("[SORT] Ring settled in magazine"));
+        printStats();
+        if (counter1 >= MAG_CAPACITY && !notifiedFull) {
+          LOG(F("[SORT] MAGAZINE FULL (5/5) - further plastic passes"));
+          notifiedFull = true;
+        }
+        sortState = SORT_WAIT_RETRACT;   // sortT0 still = kick time
+      }
+      break;
+
     case SORT_WAIT_RETRACT:
       if (!pulsing[OP1_SORT_SOL] && (!USE_RETRACT_SENSORS || active(IN_IP9))) {
         LOG(F("[SORT] OP1 retracted"));
         sortT0 = now;
         sortState = SORT_WAIT_CLEAR;
-      } else if (now - sortT0 > SORT_PULSE_MS + RETRACT_TIMEOUT_MS) {
+      } else if (now - sortT0 > SORT_CHUTE_MS + SORT_PULSE_MS + RETRACT_TIMEOUT_MS) {
         enterFault(F("OP1 did not retract (IP9)"));
       }
       break;
